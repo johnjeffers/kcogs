@@ -10,14 +10,45 @@ import (
 
 // Config holds all application configuration
 type Config struct {
-	Server  ServerConfig  `yaml:"server"`
-	Pricing PricingConfig `yaml:"pricing"`
-	Log     LogConfig     `yaml:"log"`
+	Server   ServerConfig   `yaml:"server"`
+	Clusters ClustersConfig `yaml:"clusters"`
+	Pricing  PricingConfig  `yaml:"pricing"`
+	Log      LogConfig      `yaml:"log"`
+}
+
+// ClustersConfig says which clusters kcogs reads and whether people using
+// the UI may change them.
+type ClustersConfig struct {
+	// InCluster reads the cluster kcogs runs in, with its service account.
+	InCluster bool `yaml:"inCluster"`
+	// InClusterName names that cluster in the UI and API.
+	InClusterName string `yaml:"inClusterName"`
+	// Kubeconfig is a kubeconfig file read at startup; every context in it
+	// is connected.
+	Kubeconfig string `yaml:"kubeconfig"`
+	// AllowChanges lets the UI upload kubeconfigs and connect, disconnect,
+	// or remove clusters. Unset, it is on locally and off in-cluster, where
+	// anyone who can reach the UI would otherwise make kcogs use their
+	// credentials.
+	AllowChanges *bool `yaml:"allowChanges"`
+}
+
+// ChangesAllowed reports whether the UI may change which clusters are read.
+func (c ClustersConfig) ChangesAllowed() bool {
+	if c.AllowChanges != nil {
+		return *c.AllowChanges
+	}
+	return !c.InCluster
 }
 
 // ServerConfig holds HTTP server settings
 type ServerConfig struct {
 	Port int `yaml:"port"`
+	// ShutdownDelaySeconds is how long kcogs keeps serving after it is told
+	// to stop, reporting not ready, before it closes its ports. Kubernetes
+	// can still send a pod requests for a moment after stopping it; the
+	// delay lets those finish.
+	ShutdownDelaySeconds int `yaml:"shutdownDelaySeconds"`
 }
 
 // PricingConfig holds cloud pricing settings. AWS uses the SDK's default
@@ -40,6 +71,9 @@ func DefaultConfig() *Config {
 	return &Config{
 		Server: ServerConfig{
 			Port: 8080,
+		},
+		Clusters: ClustersConfig{
+			InClusterName: "in-cluster",
 		},
 		Pricing: PricingConfig{
 			RefreshIntervalMinutes: 60,
@@ -84,6 +118,32 @@ func (c *Config) loadFromEnv() {
 		}
 	}
 
+	if inCluster := os.Getenv("KCOGS_IN_CLUSTER"); inCluster != "" {
+		if b, err := strconv.ParseBool(inCluster); err == nil {
+			c.Clusters.InCluster = b
+		}
+	}
+
+	if name := os.Getenv("KCOGS_CLUSTER_NAME"); name != "" {
+		c.Clusters.InClusterName = name
+	}
+
+	if path := os.Getenv("KCOGS_KUBECONFIG"); path != "" {
+		c.Clusters.Kubeconfig = path
+	}
+
+	if allow := os.Getenv("KCOGS_ALLOW_CLUSTER_CHANGES"); allow != "" {
+		if b, err := strconv.ParseBool(allow); err == nil {
+			c.Clusters.AllowChanges = &b
+		}
+	}
+
+	if delay := os.Getenv("KCOGS_SHUTDOWN_DELAY_SECONDS"); delay != "" {
+		if d, err := strconv.Atoi(delay); err == nil {
+			c.Server.ShutdownDelaySeconds = d
+		}
+	}
+
 	if level := os.Getenv("KCOGS_LOG_LEVEL"); level != "" {
 		c.Log.Level = level
 	}
@@ -105,8 +165,16 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("invalid port: %d", c.Server.Port)
 	}
 
+	if c.Server.ShutdownDelaySeconds < 0 {
+		return fmt.Errorf("invalid shutdown delay: %d seconds", c.Server.ShutdownDelaySeconds)
+	}
+
 	if c.Pricing.RefreshIntervalMinutes < 1 {
 		return fmt.Errorf("pricing refresh interval must be at least 1 minute")
+	}
+
+	if c.Clusters.InCluster && c.Clusters.InClusterName == "" {
+		return fmt.Errorf("the in-cluster cluster needs a name")
 	}
 
 	validLevels := map[string]bool{"debug": true, "info": true, "warn": true, "error": true}
